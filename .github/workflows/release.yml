@@ -1,0 +1,84 @@
+name: Mirror Tailscale amd64
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Tailscale version (e.g. 1.104.7), leave empty for latest"
+        required: false
+        default: ""
+  schedule:
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          set -euo pipefail
+          VER="${{ inputs.version }}"
+          if [ -z "$VER" ]; then
+            VER="$(curl -fsSL "https://pkgs.tailscale.com/stable/?mode=json" | jq -r '.TarballsVersion')"
+          fi
+          if [ -z "$VER" ] || [ "$VER" = "null" ]; then
+            echo "Failed to resolve Tailscale version" >&2
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "Resolved Tailscale version: $VER"
+
+      - name: Check if release already exists
+        id: check
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.version }}"
+          if gh release view "v${VER}" >/dev/null 2>&1; then
+            echo "Release v${VER} already exists, skipping."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download and verify Tailscale amd64 tarball
+        if: steps.check.outputs.exists != 'true'
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.version }}"
+          FILE="tailscale_${VER}_amd64.tgz"
+          URL="https://pkgs.tailscale.com/stable/${FILE}"
+
+          mkdir -p dist
+          curl -fsSL -o "dist/${FILE}" "${URL}"
+          curl -fsSL -o "dist/${FILE}.sha256" "${URL}.sha256"
+
+          EXPECTED_SHA="$(awk '{print $1}' "dist/${FILE}.sha256" | tr -d '[:space:]')"
+          (cd dist && echo "${EXPECTED_SHA}  ${FILE}" | sha256sum -c -)
+
+          cp "dist/${FILE}" "dist/tailscale_amd64.tgz"
+          cp install.sh "dist/install.sh"
+          (cd dist && sha256sum "${FILE}" "tailscale_amd64.tgz" "install.sh" > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Create GitHub Release
+        if: steps.check.outputs.exists != 'true'
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.version }}"
+          gh release create "v${VER}" \
+            --title "Tailscale ${VER} (amd64)" \
+            --notes "Mirror of official Tailscale static binary package \`tailscale_${VER}_amd64.tgz\`." \
+            --latest \
+            "dist/tailscale_${VER}_amd64.tgz" \
+            "dist/tailscale_amd64.tgz" \
+            "dist/SHA256SUMS" \
+            "dist/install.sh"
